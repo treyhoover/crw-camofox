@@ -16,9 +16,13 @@
 //! rapid-sequential searches failed with empty / 5xx results. We avoid the
 //! race entirely: a single [`tokio::sync::Mutex`] serializes all browser
 //! access and guards ONE long-lived warm tab that is reused across queries and
-//! never deleted — the context never sees concurrent tabs nor drops to zero.
-//! If the warm tab goes stale (idle eviction / camofox restart) the next
-//! navigate fails and we transparently recreate the tab and retry once.
+//! is not deleted during steady-state reuse — the context never sees concurrent
+//! tabs nor drops to zero. Failure recovery discards only the poisoned tab.
+//! If the warm tab goes stale (idle eviction / camofox restart), or a browser
+//! operation times out after the caller has given up, the tab is discarded and
+//! we transparently recreate it and retry once. The timeout case matters because
+//! camofox-browser's navigation guard is longer than CRW's client deadline: the
+//! server-side navigation can still be running after reqwest has timed out.
 //!
 //! Rows are mapped into the existing [`SearxngResponse`] shape so the entire
 //! downstream transform / rerank pipeline (`transform.rs`, `rerank.rs`) is
@@ -46,8 +50,8 @@ const USER_ID: &str = "crw-search";
 const SESSION_KEY: &str = "search";
 
 /// Pause before recreating a stale tab, giving any in-flight upstream context
-/// relaunch a moment to settle before we retry. Only hit on the rare
-/// stale-tab path (idle eviction / camofox restart), not the steady state.
+/// relaunch or page close a moment to settle before we retry. Only hit on the
+/// rare stale-tab path, not the steady state.
 const RETRY_BACKOFF: Duration = Duration::from_millis(750);
 
 /// JS evaluated in the Google SERP to extract result rows. Returns a JSON
@@ -260,6 +264,34 @@ impl CamofoxSearchClient {
             })
     }
 
+    /// Best-effort cleanup for a tab whose request timed out or whose context
+    /// disappeared. Camofox's DELETE endpoint accepts `userId` in the JSON
+    /// body; use a short per-request timeout so cleanup never delays the retry
+    /// for the full search deadline.
+    async fn discard_tab(&self, tab_id: &str) {
+        let result = self
+            .auth(self.http.delete(format!("{}/tabs/{tab_id}", self.base_url)))
+            .timeout(Duration::from_secs(5))
+            .json(&json!({ "userId": USER_ID }))
+            .send()
+            .await;
+
+        match result {
+            Ok(response) if response.status().is_success() || response.status().as_u16() == 404 => {
+            }
+            Ok(response) => {
+                tracing::debug!(
+                    tab_id,
+                    status = response.status().as_u16(),
+                    "camofox stale-tab cleanup returned an error"
+                );
+            }
+            Err(error) => {
+                tracing::debug!(tab_id, error = %error, "camofox stale-tab cleanup failed");
+            }
+        }
+    }
+
     /// Run the requested engines via Camofox and map the merged rows into a
     /// [`SearxngResponse`]. Typed [`SearchError`]s match the SearXNG client so
     /// the route layer's existing error mapping applies unchanged.
@@ -294,12 +326,22 @@ impl CamofoxSearchClient {
                 match self.attempt(&mut tab, engine, params).await {
                     Ok(rows) => Ok(rows),
                     Err(e) if is_stale_tab(&e) => {
-                        // Warm tab/context died (idle eviction or camofox
-                        // restart). Drop the dead id, let any in-flight relaunch
-                        // settle, then recreate and retry this engine once.
-                        *tab = None;
+                        // Warm tab/context died, or a timed-out browser request
+                        // may still be running server-side. Close the old page
+                        // before dropping the id so retries do not accumulate
+                        // tabs or race the previous navigation.
+                        if let Some(stale_id) = tab.take() {
+                            self.discard_tab(&stale_id).await;
+                        }
                         tokio::time::sleep(RETRY_BACKOFF).await;
-                        self.attempt(&mut tab, engine, params).await
+                        let retry = self.attempt(&mut tab, engine, params).await;
+                        if let Err(ref retry_err) = retry
+                            && is_stale_tab(retry_err)
+                            && let Some(retry_id) = tab.take()
+                        {
+                            self.discard_tab(&retry_id).await;
+                        }
+                        retry
                     }
                     Err(e) => Err(e),
                 }
@@ -553,16 +595,17 @@ fn merge_results(
     }
 }
 
-/// Whether an error means the warm tab/context is gone and recreating it could
-/// recover — a missing tab (404), a server-side fault like the upstream
-/// `window is null` (5xx), or a dropped connection during a relaunch. A
-/// timeout or a malformed-response parse error won't be helped by recreating,
-/// so they're reported as-is.
+/// Whether an error means the warm tab/context is gone or unsafe to reuse and
+/// recreating it could recover — a missing tab (404), a server-side fault like
+/// the upstream `window is null` (5xx), a dropped connection during a relaunch,
+/// or a timeout. The timeout case is important because the server-side
+/// navigation may outlive CRW's reqwest deadline and leave the warm tab busy.
 fn is_stale_tab(e: &SearchError) -> bool {
     match e {
         SearchError::Upstream { status, .. } => *status == 404 || *status >= 500,
         SearchError::Transport(_) => true,
-        SearchError::Timeout | SearchError::InvalidResponse(_) => false,
+        SearchError::Timeout => true,
+        SearchError::InvalidResponse(_) => false,
     }
 }
 
@@ -643,6 +686,11 @@ mod extractor_tests {
         assert_eq!(resp.unresponsive_engines.len(), 1);
         assert_eq!(resp.unresponsive_engines[0][0], "bing");
         assert_eq!(resp.unresponsive_engines[0][1], "timed out");
+    }
+
+    #[test]
+    fn timeout_marks_warm_tab_stale() {
+        assert!(is_stale_tab(&SearchError::Timeout));
     }
 }
 

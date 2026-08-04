@@ -230,6 +230,12 @@ async fn recreates_tab_and_retries_after_stale_failure() {
         .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
+    Mock::given(method("DELETE"))
+        .and(path("/tabs/tab-1"))
+        .and(body_partial_json(json!({ "userId": "crw-search" })))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
     // tab-2 is healthy.
     Mock::given(method("POST"))
         .and(path("/tabs/tab-2/navigate"))
@@ -252,5 +258,65 @@ async fn recreates_tab_and_retries_after_stale_failure() {
         .fetch(&params("recover"))
         .await
         .expect("search should recover by recreating the tab");
+    assert_eq!(resp.results.len(), 1);
+}
+
+/// A reqwest timeout can happen before camofox-browser's longer server-side
+/// navigation guard finishes. The timed-out warm tab must be discarded before
+/// the retry so the next query does not reuse a page with an in-flight
+/// navigation.
+#[tokio::test]
+async fn recreates_tab_and_retries_after_timeout() {
+    let server = MockServer::start().await;
+    let rows = serde_json::to_string(&json!([
+        { "url": "https://a.example", "title": "A", "content": "" },
+    ]))
+    .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/tabs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tabId": "tab-1" })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tabs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "tabId": "tab-2" })))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tabs/tab-1/navigate"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(100)))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/tabs/tab-1"))
+        .and(body_partial_json(json!({ "userId": "crw-search" })))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tabs/tab-2/navigate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tabs/tab-2/wait"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tabs/tab-2/evaluate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "result": rows })))
+        .mount(&server)
+        .await;
+
+    let client = CamofoxSearchClient::new(server.uri(), None, None, Duration::from_millis(20));
+    let resp = client
+        .fetch(&params("timeout recovery"))
+        .await
+        .expect("search should recover after replacing timed-out tab");
     assert_eq!(resp.results.len(), 1);
 }
