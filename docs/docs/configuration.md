@@ -56,7 +56,8 @@ ws_url = "ws://127.0.0.1:9222/"
 
 [search]
 enabled = true
-timeout_ms = 15000
+# Camofox's navigation guard is 30s; keep a 5s response/cleanup margin.
+timeout_ms = 35000
 default_limit = 5
 max_limit = 20
 # searxng_url = "http://localhost:8080"   # opt-in backend; Camofox takes precedence when both are set

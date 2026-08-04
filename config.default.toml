@@ -150,7 +150,9 @@ always_run = false
 # (`search_disabled`).
 [search]
 enabled = true
-timeout_ms = 15000
+# Camofox's navigation guard is 30s; keep a 5s margin for the response and
+# stale-tab cleanup before CRW returns a timeout.
+timeout_ms = 35000
 default_limit = 5
 max_limit = 20
 # W0 (gated, default false): pin search infoboxes[]/answers[] (Wikidata/Wikipedia

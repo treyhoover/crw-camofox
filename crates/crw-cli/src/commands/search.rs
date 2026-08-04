@@ -93,8 +93,8 @@ pub struct SearchArgs {
     #[arg(long)]
     pub safesearch: Option<u8>,
 
-    /// Request timeout in seconds
-    #[arg(long, default_value = "30")]
+    /// Request timeout in seconds (Camofox needs 30s for navigation plus margin)
+    #[arg(long, default_value = "35")]
     pub timeout: u64,
 
     /// Project JSON output to a comma-separated subset of fields

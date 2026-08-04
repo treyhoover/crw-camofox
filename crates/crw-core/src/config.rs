@@ -207,7 +207,9 @@ pub struct SearchConfig {
     /// (1 RPS) unauthenticated tier.
     #[serde(default)]
     pub s2_api_key: Option<String>,
-    /// End-to-end timeout for the SearXNG call in milliseconds.
+    /// End-to-end timeout for the search upstream in milliseconds. The default
+    /// leaves a response margin above camofox-browser's 30-second navigation
+    /// guard when Camofox is the configured backend.
     #[serde(default = "default_search_timeout_ms")]
     pub timeout_ms: u64,
     /// Default `limit` when the request omits it.
@@ -406,7 +408,8 @@ fn default_true_search() -> bool {
     true
 }
 fn default_search_timeout_ms() -> u64 {
-    15_000
+    // Camofox's navigate guard is 30s; leave time for the response and cleanup.
+    35_000
 }
 fn default_search_limit() -> u32 {
     5
