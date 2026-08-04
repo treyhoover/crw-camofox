@@ -461,6 +461,19 @@ impl FallbackRenderer {
         self.js_renderers.iter().map(|r| r.name()).collect()
     }
 
+    /// Return the next configured JS renderer after `current` in fallback
+    /// order. Post-extraction quality recovery uses this instead of naming a
+    /// removed tier such as `chrome` directly.
+    pub fn next_js_renderer_after(&self, current: &str) -> Option<&str> {
+        let index = self
+            .js_renderers
+            .iter()
+            .position(|renderer| renderer.name() == current)?;
+        self.js_renderers
+            .get(index + 1)
+            .map(|renderer| renderer.name())
+    }
+
     /// Fetch a URL with smart mode: HTTP first, then JS if needed.
     ///
     /// When `render_js` is `None` (auto-detect), the renderer also escalates to
@@ -1444,6 +1457,23 @@ mod tests {
         let cfg = base_cfg(RendererMode::Auto);
         let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default()).unwrap();
         assert!(r.js_renderer_names().is_empty());
+    }
+
+    #[test]
+    fn next_js_renderer_after_follows_fallback_order() {
+        let lightpanda = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Ok("lightpanda".into()),
+        }) as Arc<dyn PageFetcher>;
+        let camofox = Arc::new(MockFetcher {
+            name: "camofox",
+            behavior: MockBehavior::Ok("camofox".into()),
+        }) as Arc<dyn PageFetcher>;
+        let r = make_renderer_with_mocks(vec![lightpanda, camofox]);
+
+        assert_eq!(r.next_js_renderer_after("lightpanda"), Some("camofox"));
+        assert_eq!(r.next_js_renderer_after("camofox"), None);
+        assert_eq!(r.next_js_renderer_after("chrome"), None);
     }
 
     #[cfg(feature = "cdp")]

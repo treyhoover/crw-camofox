@@ -318,21 +318,24 @@ async fn scrape_url_inner(
 
         let escalate_for_quality =
             !md_is_byte_thin && md_is_low_quality && fetch_result.html.len() > 5000;
+        // If the prior tier was LightPanda (returned 200 with thin/no content
+        // that fooled the renderer-level thinness check), force the next
+        // configured renderer. The fork's ladder is LightPanda → Camofox, so
+        // hardcoding the removed `chrome` tier made this recovery path fail with
+        // "requested renderer 'chrome' not in pool".
+        // Otherwise (HTTP tier), let the configured chain or request pin decide.
+        let escalation_target: Option<&str> = if prior_renderer == Some("lightpanda") {
+            renderer.next_js_renderer_after("lightpanda")
+        } else {
+            pinned
+        };
+        let has_next_renderer = prior_renderer != Some("lightpanda") || escalation_target.is_some();
         let should_escalate = (md_is_byte_thin || escalate_for_quality)
             && used_low_tier
             && should_escalate_status
-            && escalation_eligible;
+            && escalation_eligible
+            && has_next_renderer;
         if should_escalate {
-            // If the prior tier was lightpanda (returned 200 with thin/no content
-            // that fooled the renderer-level thinness check), force chrome on the
-            // escalation. Falling back to "auto" would just hit lightpanda again.
-            // Otherwise (http tier), let the chain decide so chrome can be reached
-            // through the existing failover path.
-            let escalation_target: Option<&str> = if prior_renderer == Some("lightpanda") {
-                Some("chrome")
-            } else {
-                pinned
-            };
             let quality_score_before = md_quality.as_ref().map(|q| q.score);
             tracing::info!(
                 url = %req.url,
