@@ -5,9 +5,13 @@
 //! without a live Firefox.
 
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use std::time::Duration;
 
-use axum::extract::Path;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, post};
@@ -32,6 +36,23 @@ async fn create_tab(Json(body): Json<Value>) -> impl IntoResponse {
         StatusCode::OK,
         Json(json!({ "ok": true, "tabId": "tab-1", "sessionKey": "s-1" })),
     )
+}
+
+async fn create_tab_transient_500(
+    State(calls): State<Arc<AtomicUsize>>,
+    Json(_body): Json<Value>,
+) -> impl IntoResponse {
+    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "window is null" })),
+        )
+    } else {
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "tabId": "tab-recovered", "sessionKey": "s-1" })),
+        )
+    }
 }
 
 async fn wait(Path(_id): Path<String>, Json(_body): Json<Value>) -> Json<Value> {
@@ -154,6 +175,41 @@ async fn fetch_bounded_by_deadline_not_client_timeout() {
         elapsed < Duration::from_secs(3),
         "must be bounded by the ~600ms deadline, not the 10s client timeout; took {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn fetch_retries_transient_tab_create_5xx() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/tabs", post(create_tab_transient_500))
+        .route("/tabs/{id}/wait", post(wait))
+        .route("/tabs/{id}/evaluate", post(evaluate))
+        .route("/tabs/{id}", delete(close_tab))
+        .with_state(calls.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let renderer = CamofoxRenderer::new(
+        "camofox",
+        &format!("http://{addr}"),
+        None,
+        Duration::from_secs(5),
+    );
+    let result = renderer
+        .fetch(
+            "https://example.com",
+            &HashMap::new(),
+            None,
+            Deadline::now_plus(Duration::from_secs(5)),
+        )
+        .await
+        .expect("transient /tabs 500 should be retried");
+
+    assert!(result.html.contains("camofox rendered"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

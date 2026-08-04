@@ -39,6 +39,13 @@ const OUTER_HTML_EXPR: &str = "document.documentElement.outerHTML";
 /// context toward MAX_SESSIONS, so the reap must still get a real chance to run.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(3);
 
+/// Camofox can briefly return 5xx from `/tabs` while a persistent context is
+/// relaunching after the previous per-fetch tab was closed. Retry only those
+/// known transient server errors; a timed-out create is not retried because the
+/// server may have created a tab whose response was lost.
+const TAB_CREATE_MAX_ATTEMPTS: usize = 4;
+const TAB_CREATE_RETRY_BACKOFF: Duration = Duration::from_millis(750);
+
 /// Renderer backed by a camofox-browser REST endpoint.
 pub struct CamofoxRenderer {
     name: String,
@@ -155,6 +162,46 @@ impl CamofoxRenderer {
             Err(_) => Err(CrwError::Timeout(budget.as_millis() as u64)),
         }
     }
+
+    /// Create a render tab, retrying the short-lived 5xx window that Camofox
+    /// exposes while it relaunches a persistent context after tab teardown.
+    async fn create_tab(&self, url: &str, deadline: Deadline) -> CrwResult<CreateTabResponse> {
+        let body = json!({ "userId": USER_ID, "sessionKey": SESSION_KEY, "url": url });
+        for attempt in 0..TAB_CREATE_MAX_ATTEMPTS {
+            match self
+                .post_decode_within::<CreateTabResponse>(
+                    "/tabs",
+                    body.clone(),
+                    deadline.remaining(),
+                )
+                .await
+            {
+                Ok(tab) => return Ok(tab),
+                Err(error)
+                    if attempt + 1 < TAB_CREATE_MAX_ATTEMPTS
+                        && is_retryable_tab_create_error(&error)
+                        && deadline.remaining() > TAB_CREATE_RETRY_BACKOFF =>
+                {
+                    tracing::debug!(
+                        attempt = attempt + 1,
+                        max_attempts = TAB_CREATE_MAX_ATTEMPTS,
+                        "camofox /tabs returned a transient server error; retrying"
+                    );
+                    tokio::time::sleep(TAB_CREATE_RETRY_BACKOFF).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("tab-create retry loop always returns")
+    }
+}
+
+fn is_retryable_tab_create_error(error: &CrwError) -> bool {
+    matches!(
+        error,
+        CrwError::RendererError(message)
+            if message.contains("camofox /tabs returned 5")
+    )
 }
 
 #[async_trait]
@@ -174,20 +221,11 @@ impl PageFetcher for CamofoxRenderer {
         let start = Instant::now();
 
         // 1. Open a tab navigated at `url`. Send + body decode bounded by the
-        //    request budget so a stalled navigate cannot overrun the deadline.
-        //    NOTE: if create succeeds server-side but the response times out here
-        //    we never learn `tab_id`, so that one tab can leak until camofox
-        //    idle-evicts it. Eliminating that race needs the warm-tab+mutex model
-        //    the search client uses (crw-search::camofox_search); tracked as the
-        //    next step, out of scope for the deadline fix.
-        let tab_id = self
-            .post_decode_within::<CreateTabResponse>(
-                "/tabs",
-                json!({ "userId": USER_ID, "sessionKey": SESSION_KEY, "url": url }),
-                deadline.remaining(),
-            )
-            .await?
-            .tab_id;
+        //    request budget so a stalled create cannot overrun the deadline.
+        //    Short-lived 5xx responses during persistent-context relaunch are
+        //    retried by create_tab; timed-out creates are not retried because the
+        //    server may have created a tab whose response was lost.
+        let tab_id = self.create_tab(url, deadline).await?.tab_id;
 
         // 2. Wait for readiness, bounded by the smaller of the caller's
         //    `wait_for_ms` hint and the remaining request budget. The HTTP call
